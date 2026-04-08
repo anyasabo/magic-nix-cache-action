@@ -106261,6 +106261,7 @@ async function flakeHubLogin(netrc) {
 
 
 
+
 var ENV_DAEMON_DIR = "MAGIC_NIX_CACHE_DAEMONDIR";
 var ENV_MNC_ADDR = "MAGIC_NIX_CACHE_ADDRESS";
 var FACT_ENV_VARS_PRESENT = "required_env_vars_present";
@@ -106427,6 +106428,7 @@ var MagicNixCacheAction = class extends DetSysAction {
             inputs_exports.getString("startup-notification-port"),
             () => {
               debug(`Notify server running.`);
+              notifyServer.unref();
               const addr = notifyServer.address();
               if (typeof addr === "string") {
                 resolveListening([promise, addr]);
@@ -106493,23 +106495,32 @@ var MagicNixCacheAction = class extends DetSysAction {
         const pidFile = external_path_.join(this.daemonDir, "daemon.pid");
         await promises_namespaceObject.writeFile(pidFile, `${daemon.pid}`);
         info("Waiting for magic-nix-cache to start...");
-        this.hostAndPort = await promiseResult[0];
+        const daemonExitedEarly = (async () => {
+          const [code, signal] = await (0,external_events_.once)(daemon, "exit");
+          throw new Error(daemonExitMessage(code, signal));
+        })();
+        try {
+          this.hostAndPort = await Promise.race([
+            promiseResult[0],
+            daemonExitedEarly
+          ]);
+        } catch (e) {
+          this.daemonStarted = false;
+          saveState(STATE_STARTED, "");
+          this.exitMain(stringifyError(e));
+          resolve();
+          return;
+        }
         exportVariable(ENV_MNC_ADDR, this.hostAndPort);
         resolve();
+        daemon.removeAllListeners("exit");
         daemon.on("exit", (code, signal) => {
-          let msg;
-          if (signal) {
-            msg = `Daemon was killed by signal ${signal}`;
-          } else if (code) {
-            msg = `Daemon exited with code ${code}`;
-          } else {
-            msg = "Daemon unexpectedly exited";
-          }
-          this.exitMain(msg);
+          this.exitMain(daemonExitMessage(code, signal));
         });
         daemon.unref();
       }).catch((e) => {
         this.exitMain(`Error in notifyPromise: ${stringifyError(e)}`);
+        resolve();
       });
     });
     info("Launched Magic Nix Cache");
@@ -106601,6 +106612,14 @@ var MagicNixCacheAction = class extends DetSysAction {
     return state !== "" ? state : void 0;
   }
 };
+function daemonExitMessage(code, signal) {
+  if (signal) {
+    return `Daemon was killed by signal ${signal}`;
+  } else if (code) {
+    return `Daemon exited with code ${code}`;
+  }
+  return "Daemon unexpectedly exited";
+}
 function main() {
   new MagicNixCacheAction().execute();
 }
