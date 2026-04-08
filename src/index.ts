@@ -6,6 +6,7 @@ import { DetSysAction, inputs, stringifyError } from "detsys-ts";
 import got, { Got, Response } from "got";
 import * as http from "http";
 import { SpawnOptions, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdirSync, openSync, readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -242,6 +243,9 @@ class MagicNixCacheAction extends DetSysAction {
             inputs.getString("startup-notification-port"),
             () => {
               actionsCore.debug(`Notify server running.`);
+              // Unref so the server doesn't keep the process alive if the
+              // daemon exits before sending the startup notification.
+              notifyServer.unref();
               const addr = notifyServer.address();
               if (typeof addr === "string") {
                 resolveListening([promise, addr]);
@@ -326,21 +330,36 @@ class MagicNixCacheAction extends DetSysAction {
 
           actionsCore.info("Waiting for magic-nix-cache to start...");
 
-          this.hostAndPort = await promiseResult[0];
+          // Rejects if the daemon exits before sending the startup notification,
+          // preventing the action from hanging (e.g. on a credential error).
+          const daemonExitedEarly = (async () => {
+            const [code, signal] = await once(daemon, "exit");
+            throw new Error(daemonExitMessage(code, signal));
+          })();
+
+          try {
+            this.hostAndPort = await Promise.race([
+              promiseResult[0],
+              daemonExitedEarly,
+            ]);
+          } catch (e) {
+            // Daemon exited before sending the startup notification.
+            // Reset daemonStarted so the post phase skips teardown.
+            this.daemonStarted = false;
+            actionsCore.saveState(STATE_STARTED, "");
+            this.exitMain(stringifyError(e));
+            resolve();
+            return;
+          }
+
           actionsCore.exportVariable(ENV_MNC_ADDR, this.hostAndPort);
           resolve();
 
+          // Remove the once() listener added for early-exit detection, then
+          // re-register to catch unexpected exits during the running phase.
+          daemon.removeAllListeners("exit");
           daemon.on("exit", (code, signal) => {
-            let msg: string;
-            if (signal) {
-              msg = `Daemon was killed by signal ${signal}`;
-            } else if (code) {
-              msg = `Daemon exited with code ${code}`;
-            } else {
-              msg = "Daemon unexpectedly exited";
-            }
-
-            this.exitMain(msg);
+            this.exitMain(daemonExitMessage(code, signal));
           });
 
           daemon.unref();
@@ -348,6 +367,9 @@ class MagicNixCacheAction extends DetSysAction {
         // eslint-disable-next-line github/no-then
         .catch((e: unknown) => {
           this.exitMain(`Error in notifyPromise: ${stringifyError(e)}`);
+          // Ensure the outer promise resolves so the action can exit cleanly
+          // in strict mode (where exitMain calls setFailed rather than process.exit).
+          resolve();
         });
     });
 
@@ -461,6 +483,18 @@ class MagicNixCacheAction extends DetSysAction {
     const state = actionsCore.getState(STATE_ERROR_IN_MAIN);
     return state !== "" ? state : undefined;
   }
+}
+
+function daemonExitMessage(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+): string {
+  if (signal) {
+    return `Daemon was killed by signal ${signal}`;
+  } else if (code) {
+    return `Daemon exited with code ${code}`;
+  }
+  return "Daemon unexpectedly exited";
 }
 
 function main(): void {
